@@ -1,0 +1,282 @@
+---
+name: ROS Docker Image
+
+on:
+  workflow_call:
+    inputs:
+      main_branch_name:
+        description: Branch that publishes the nightly and stable images.
+        type: string
+        default: main
+      dockerfile:
+        description: Path to the Dockerfile.
+        type: string
+        default: Dockerfile
+      repo_name:
+        description: Docker Hub repository. Empty takes the GitHub repository name without "-docker".
+        type: string
+        default: ''
+      prefix:
+        description: Tag prefix, also the PREFIX build argument (e.g. "vulcanexus-").
+        type: string
+        default: ''
+      build_type:
+        description: '"development" or "stable".'
+        type: string
+        default: development
+      branch_name:
+        description: BRANCH_NAME build argument.
+        type: string
+        default: main
+      ros_distro:
+        description: ROS distribution, also the ROS_DISTRO build argument.
+        type: string
+        default: jazzy
+      platforms:
+        description: Comma separated platforms, each built on its own native runner.
+        type: string
+        default: linux/amd64, linux/arm64
+      amd64_runner:
+        description: Runner of the linux/amd64 build.
+        type: string
+        default: ubuntu-24.04
+      arm64_runner:
+        description: Runner of the linux/arm64 build.
+        type: string
+        default: ubuntu-24.04-arm
+      build_args:
+        description: Additional build arguments, one NAME=value per line.
+        type: string
+        default: ''
+      cache:
+        description: Reuse the layers of the last published images. Sets the APT_CACHE_BUST build
+          argument to the current week.
+        type: boolean
+        default: false
+      cache_branch:
+        description: Additional branch whose image is used as a cache (e.g. "devel").
+        type: string
+        default: ''
+      feature_branch_tag_suffix:
+        description: Suffix of the tag published from a branch other than the main one.
+        type: string
+        default: ''
+      target_distro:
+        description: '[stable] ROS distribution of the existing image.'
+        type: string
+        default: ''
+      target_release:
+        description: '[stable] Version of the existing image (e.g. 1.0.12).'
+        type: string
+        default: ''
+      target_date:
+        description: '[stable] Date of the existing image (YYYYMMDD).'
+        type: string
+        default: ''
+    secrets:
+      dockerhub_username:
+        required: true
+      dockerhub_token:
+        required: true
+      build_secrets:
+        description: BuildKit secrets, one NAME=value per line.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      image: ${{ steps.plan.outputs.image }}
+      tag: ${{ steps.plan.outputs.tag }}
+      date: ${{ steps.plan.outputs.date }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      build_args: ${{ steps.plan.outputs.build_args }}
+      cache_from: ${{ steps.plan.outputs.cache_from }}
+    steps:
+      - name: Plan the build
+        id: plan
+        env:
+          AMD64_RUNNER: ${{ inputs.amd64_runner }}
+          ARM64_RUNNER: ${{ inputs.arm64_runner }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          CACHE: ${{ inputs.cache }}
+          CACHE_BRANCH: ${{ inputs.cache_branch }}
+          EVENT: ${{ github.event_name }}
+          MAIN_BRANCH: ${{ inputs.main_branch_name }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          PLATFORMS: ${{ inputs.platforms }}
+          PREFIX: ${{ inputs.prefix }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_NAME: ${{ inputs.repo_name || github.event.repository.name }}
+          ROS_DISTRO: ${{ inputs.ros_distro }}
+          TAG_SUFFIX: ${{ inputs.feature_branch_tag_suffix }}
+          TARGET_DISTRO: ${{ inputs.target_distro }}
+        run: |
+          image="husarion/${REPO_NAME%-docker}"
+          base="${PREFIX}${ROS_DISTRO}"
+          mode=skip
+          tag="${base}-nightly"
+          if [ "$REF_NAME" != "$MAIN_BRANCH" ]; then
+            if [ "$EVENT" = workflow_dispatch ]; then
+              mode=feature
+              tag="${base}-${REF_NAME}${TAG_SUFFIX:+-$TAG_SUFFIX}"
+            fi
+          elif [ "$BUILD_TYPE" = stable ]; then
+            # Callers with a matrix of distributions run once per distribution.
+            if [ "$EVENT" = workflow_dispatch ] && [ "$ROS_DISTRO" = "$TARGET_DISTRO" ]; then
+              mode=stable
+            fi
+          elif [ "$EVENT" = workflow_dispatch ] || [ "$EVENT" = repository_dispatch ] || [ "$MERGED" = true ]; then
+            mode=main
+          fi
+
+          matrix='[]'
+          for platform in ${PLATFORMS//,/ }; do
+            case "$platform" in
+              linux/amd64) runner="$AMD64_RUNNER" ;;
+              linux/arm64) runner="$ARM64_RUNNER" ;;
+              *) echo "::error::Unsupported platform '$platform'"; exit 1 ;;
+            esac
+            matrix=$(jq -c --arg p "$platform" --arg a "${platform#*/}" --arg r "$runner" \
+              '. + [{platform: $p, arch: $a, runner: $r}]' <<< "$matrix")
+          done
+          [ "$matrix" != '[]' ] || { echo "::error::No platforms given"; exit 1; }
+
+          {
+            echo "mode=$mode"
+            echo "image=$image"
+            echo "tag=$tag"
+            echo "date=$(date +%Y%m%d)"
+            # Unique within a run: one caller can build several images.
+            echo "artifact=digest-${image#*/}-${base}"
+            echo "matrix=$matrix"
+            if [ "$CACHE" = true ]; then
+              echo "build_args=APT_CACHE_BUST=$(date +%G-W%V)"
+              echo "cache_from<<EOF"
+              echo "type=registry,ref=${image}:${tag}"
+              if [ -n "$CACHE_BRANCH" ]; then
+                echo "type=registry,ref=${image}:${base}-${CACHE_BRANCH}"
+              fi
+              echo "EOF"
+            fi
+          } >> "$GITHUB_OUTPUT"
+          echo "Mode: $mode, image: $image:$tag" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'main' || needs.prepare.outputs.mode == 'feature'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.dockerhub_username }}
+          password: ${{ secrets.dockerhub_token }}
+
+      # Pushed without a tag: the tags change only when every platform has been built.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            ROS_DISTRO=${{ inputs.ros_distro }}
+            PREFIX=${{ inputs.prefix }}
+            BRANCH_NAME=${{ inputs.branch_name }}
+            ${{ needs.prepare.outputs.build_args }}
+            ${{ inputs.build_args }}
+          secrets: ${{ secrets.build_secrets }}
+          cache-from: ${{ needs.prepare.outputs.cache_from }}
+          cache-to: type=inline
+
+      - name: Save the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "$DIGEST" > "$RUNNER_TEMP/${{ matrix.arch }}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.prepare.outputs.artifact }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    # A stable release has no build: it adds tags to an existing image.
+    if: >-
+      !cancelled() && (needs.build.result == 'success' || needs.prepare.outputs.mode == 'stable')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.dockerhub_username }}
+          password: ${{ secrets.dockerhub_token }}
+
+      - name: Download the digests
+        if: needs.prepare.outputs.mode != 'stable'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ needs.prepare.outputs.artifact }}-a*64
+          path: digests
+          merge-multiple: true
+
+      - name: Publish the tags
+        env:
+          BUILD_DATE: ${{ needs.prepare.outputs.date }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          PREFIX: ${{ inputs.prefix }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          TARGET_DISTRO: ${{ inputs.target_distro }}
+          TARGET_RELEASE: ${{ inputs.target_release }}
+        run: |
+          if [ "$MODE" = stable ]; then
+            distro="${PREFIX}${TARGET_DISTRO}"
+            release="${distro}-${TARGET_RELEASE}"
+            sources=("${IMAGE}:${release}-${TARGET_DATE}")
+            tags=("$distro" "${distro}-nightly" "$release" "${release}-${TARGET_DATE}-stable")
+          else
+            sources=()
+            for file in digests/*; do
+              sources+=("${IMAGE}@$(cat "$file")")
+            done
+            tags=("$TAG")
+            if [ "$MODE" = main ]; then
+              # Copied out instead of run, so any architecture works on this runner.
+              arch=$(find digests -type f -printf '%f\n' | sort | head -n 1)
+              container=$(docker create --platform "linux/${arch}" "${IMAGE}@$(cat "digests/${arch}")" true)
+              docker cp -L "${container}:/version.txt" version.txt
+              docker rm "$container" > /dev/null
+              version=$(tr -d '[:space:]' < version.txt)
+              [ -n "$version" ] || { echo "::error::/version.txt is empty"; exit 1; }
+              tags+=("${TAG%-nightly}-${version}-${BUILD_DATE}")
+            fi
+          fi
+
+          args=()
+          for tag in "${tags[@]}"; do
+            args+=(--tag "${IMAGE}:${tag}")
+          done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          printf -- "- ${IMAGE}:%s\n" "${tags[@]}" >> "$GITHUB_STEP_SUMMARY"
