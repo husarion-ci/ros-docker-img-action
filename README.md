@@ -1,154 +1,98 @@
 # ros-docker-img-action
 
-Publish docker images with tags containing ROS distro, package version, release date and manage stable releases.
+Reusable workflow that builds ROS Docker images and publishes them on Docker Hub. The tags contain the ROS distribution, the package version and the date.
 
-## Examples
+Each platform is built on its own native runner. When all of them have succeeded, they are published together as one multi-platform image. If one fails, no tag changes.
 
-Create `your-repo-docker/.github/workflows/build-docker.img.yaml` and use one of the following templates
-
-### Minimal workflow
-
-It will publish the images:
-- `husarion/your-repo:humble-<tag>-<date>`
-- `husarion/your-repo:humble-nightly`
+## Usage
 
 ```yaml
-name: Build/Publish Docker Image (development only)
+name: Build Docker
 
-on: 
-  workflow_dispatch:
-
-  repository_dispatch:
-    types: [rebuild]
-  pull_request:
-    types:
-      - closed
-      - opened
-
-jobs:
-  build:
-    runs-on: ubuntu-20.04
-
-    steps:
-
-      - name: Checkout
-        uses: actions/checkout@v2
-
-      - name: Build Docker Image
-        uses: husarion-ci/ros-docker-img-action@v0.1
-        with:
-          dockerhub_username: ${{ secrets.DOCKERHUB_USERNAME }}
-          dockerhub_token:  ${{ secrets.DOCKERHUB_TOKEN }}
-```
-
-### Full workflow
-
-It will publish the images:
-
-1. On `repository_dispatch` or `repository_dispatch` or `workflow_dispatch` with `build_type=development`
-- `husarion/your-repo:<ros-distro>-<tag>-<date>`
-- `husarion/your-repo:<ros-distro>-nightly`
-
-2. On `repository_dispatch` with `build_type=stable`
-- `husarion/your-repo:<ros-distro>-<tag>-<date>-stable`
-- `husarion/your-repo:<ros-distro>-<tag>-<date>`
-- `husarion/your-repo:<ros-distro>-<tag>`
-- `husarion/your-repo:<ros-distro>-nightly`
-- `husarion/your-repo:<ros-distro>`
-
-3. On `repository_dispatch` on different branch than `main` (eg. `my-feature-1`)
-- `husarion/your-repo:<ros-distro>-my-feature-1`
-
-4. On `repository_dispatch` on different branch than `main` (eg. `my-feature-1`) with a custom tag suffix
-- `husarion/your-repo:<ros-distro>-my-feature-1-<tag-suffix>`
-
-```yaml
-name: Build/Publish Docker Image 
-
-on: 
+on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Is it a \"development\" or a \"stable\" release?"
+        description: Is it a "development" or a "stable" release?
         required: true
-        default: 'development'
         type: choice
-        options:
-          - development
-          - stable
-      target_distro:
-        description: "In case of \"stable\" release specify the ROS distro of the existing docker image (eg. humble)"
-        type: string
-        default: "ardent"
+        default: development
+        options: [development, stable]
       target_release:
-        description: "In case of \"stable\" release specify the version of the existing docker image (eg. 1.0.12)"
+        description: '[stable] Version of the existing image (e.g. 1.0.12)'
         type: string
-        default: "0.0.0"
       target_date:
-        description: "In case of \"stable\" release specify the date of the existing docker image in format YYYYMMDD (eg. 20220124)"
+        description: '[stable] Date of the existing image (YYYYMMDD)'
         type: string
-        default: "20131206"
-      feature_branch_tag_suffix:
-        description: "In case of \"development\" release from a feature branch specify the custom tag suffix for the docker image"
-        type: string
-        default: ""
   repository_dispatch:
     types: [rebuild]
   pull_request:
-    types:
-      - closed
-      - opened
+    types: [closed]
 
 jobs:
   build:
-    runs-on: ubuntu-20.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - ros-distro: foxy
-            platforms: "linux/amd64, linux/arm64"
-          - ros-distro: galactic
-            platforms: "linux/amd64, linux/arm64"
-          - ros-distro: humble
-            platforms: "linux/amd64, linux/arm64"
-
-    steps:
-
-      - name: Checkout
-        uses: actions/checkout@v2
-
-      - name: Build Docker Image
-        uses: husarion-ci/ros-docker-img-action@v0.1
-        with:
-          dockerhub_username: ${{ secrets.DOCKERHUB_USERNAME }}
-          dockerhub_token:  ${{ secrets.DOCKERHUB_TOKEN }}
-          build_type: ${{ inputs.build_type }}
-          ros_distro: ${{ matrix.ros-distro }}
-          platforms: ${{ matrix.platforms }}
-          # variables important only for stable release
-          target_distro: ${{ inputs.target_distro }}
-          target_release: ${{ inputs.target_release }}
-          target_date: ${{ inputs.target_date }}
-          # variables important only for development release
-          feature_branch_tag_suffix: ${{ inputs.feature_branch_tag_suffix }}
+    uses: husarion-ci/ros-docker-img-action/.github/workflows/build.yaml@v1.0
+    with:
+      main_branch_name: ros2
+      build_type: ${{ inputs.build_type || 'development' }}
+      ros_distro: jazzy
+      platforms: linux/amd64, linux/arm64
+      target_distro: jazzy
+      target_release: ${{ inputs.target_release }}
+      target_date: ${{ inputs.target_date }}
+    secrets:
+      dockerhub_username: ${{ secrets.DOCKERHUB_USERNAME }}
+      dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
 ```
+
+The image is built from the commit that started the workflow. To build several images, add one job per image or use a `matrix`.
+
+## Published tags
+
+| Started by | Branch | Tags of `husarion/<repo_name>` |
+| - | - | - |
+| `workflow_dispatch`, `repository_dispatch` or a merged pull request | main | `<distro>-nightly`, `<distro>-<version>-<date>` |
+| `workflow_dispatch` with `build_type: stable` | main | `<distro>`, `<distro>-nightly`, `<distro>-<version>`, `<distro>-<version>-<date>-stable` |
+| `workflow_dispatch` | any other | `<distro>-<branch>`, or `<distro>-<branch>-<suffix>` |
+
+Any other event publishes nothing. `prefix` goes before `<distro>`.
+
+- `<version>` is the content of `/version.txt` in the image, so an image built on the main branch must have this file.
+- A stable release builds nothing. It adds the tags to the existing `<distro>-<target_release>-<target_date>` image.
 
 ## Inputs
 
-| Name | Required | Default value | Description |
-| - | - | - | - |
-| `dockerhub_username` | yes | - | DockerHub username |
-| `dockerhub_token` | yes | - | DockerHub token |
-| `main_branch_name` | no | main | the name of the main branch - typically "main" or "master" |
-| `dockerfile` | no | Dockerfile | target Dockerfile |
-| `repo_name` | no | - | custom repository name: keep empty to get automatically from repo name |
-| `prefix` | no | - | Custom prefix after account/repo_name to be used as the `PREFIX` argument in the `Dockerfile` |
-| `build_type` | no | development | "stable" or "development" release |
-| `branch_name` | no | main | Optional branch name to be used as the `BRANCH_NAME` argument in the `Dockerfile` |
-| `ros_distro` | no | humble | Target ROS distribution to be used as the `ROS_DISTRO` argument in the `Dockerfile` |
-| `platforms` | no | linux/amd64, linux/arm64 | target architectures |
-| `target_distro` | no | ardent | [Stable release only] Point to the ROS distro (part of tag) of the **EXISTING** docker image on DockerHub |
-| `target_release` | no | 0.0.0 | [Stable release only] Point to the release number (part of tag) of the **EXISTING** docker image on DockerHub |
-| `target_date` | no | 20131206 | [Stable release only] Point to the date (part of tag) of the **EXISTING** docker image on DockerHub |
-| `feature_branch_tag_suffix` | no | - | [Development release only] Custom tag suffix for the docker image when building from a feature branch |
+| Name | Default | Description |
+| - | - | - |
+| `main_branch_name` | `main` | Branch that publishes the nightly and stable images |
+| `dockerfile` | `Dockerfile` | Path to the Dockerfile |
+| `repo_name` | GitHub repository name without `-docker` | Docker Hub repository |
+| `prefix` | - | Tag prefix, also the `PREFIX` build argument |
+| `build_type` | `development` | `development` or `stable` |
+| `branch_name` | `main` | `BRANCH_NAME` build argument |
+| `ros_distro` | `jazzy` | ROS distribution, also the `ROS_DISTRO` build argument |
+| `platforms` | `linux/amd64, linux/arm64` | Platforms to build |
+| `amd64_runner` | `ubuntu-24.04` | Runner of the `linux/amd64` build |
+| `arm64_runner` | `ubuntu-24.04-arm` | Runner of the `linux/arm64` build |
+| `build_args` | - | Additional build arguments, one `NAME=value` per line |
+| `cache` | `false` | Reuse the layers of the last published image, see below |
+| `cache_branch` | - | Additional branch whose image is used as a cache |
+| `feature_branch_tag_suffix` | - | Suffix of the tag published from a branch other than main |
+| `target_distro`, `target_release`, `target_date` | - | Existing image to release as stable |
+
+Secrets: `dockerhub_username`, `dockerhub_token` and the optional `build_secrets` (BuildKit secrets, one `NAME=value` per line).
+
+## Layer cache
+
+With `cache: true` a build reuses the layers of the last image published under the same tag, and of `cache_branch`. The cache is part of the published image, so there is no additional tag. Layers of stages that are not in the final image are always rebuilt.
+
+A cached `apt-get` layer would never be updated. The workflow therefore sets the `APT_CACHE_BUST` build argument to the current week. Declare it before the `RUN` that installs the packages, so they are renewed every week:
+
+```dockerfile
+ARG APT_CACHE_BUST=
+RUN apt-get update && apt-get install -y ...
+```
+
+## Migration from the action (v0.x)
+
+The v0.x tags still work. To migrate, replace the job that has the `husarion-ci/ros-docker-img-action@v0.x` step with a job that `uses` the workflow, and move `dockerhub_username`, `dockerhub_token` and `secrets` (now `build_secrets`) to `secrets:`. The other inputs keep their names. The default `ros_distro` is now `jazzy`.
