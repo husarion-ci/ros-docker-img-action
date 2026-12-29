@@ -152,3 +152,17 @@ jobs:
 | `target_release` | no | 0.0.0 | [Stable release only] Point to the release number (part of tag) of the **EXISTING** docker image on DockerHub |
 | `target_date` | no | 20131206 | [Stable release only] Point to the date (part of tag) of the **EXISTING** docker image on DockerHub |
 | `feature_branch_tag_suffix` | no | - | [Development release only] Custom tag suffix for the docker image when building from a feature branch |
+| `build_args` | no | - | [Development release only] Additional build arguments, one `NAME=value` per line |
+| `cache_from` | no | - | [Development release only] BuildKit cache sources, one per line |
+| `cache_to` | no | - | [Development release only] BuildKit cache destinations, one per line. Used only by the builds that push an image |
+
+### Layer cache
+
+By default every build starts from scratch. To reuse the layers of the last published image, without any additional tag:
+
+```yaml
+          cache_from: type=registry,ref=husarion/your-repo:humble-nightly
+          cache_to: type=inline
+```
+
+The first build with `cache_to` only stores the cache. `type=inline` covers the layers of the published image, not those of other build stages. A cached `apt-get` layer is not updated until its instruction or a build argument it uses changes.
